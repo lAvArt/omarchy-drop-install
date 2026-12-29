@@ -17,7 +17,7 @@ BarWidget {
   property bool popupOpen: false
   readonly property bool opened: popupOpen
 
-  function open() { errorKey = ""; popupOpen = true; reload() }
+  function open() { field.text = ""; errorKey = ""; popupOpen = true; reload() }
   function close() { popupOpen = false }
   function reload() { lister.running = true }
 
