@@ -1,46 +1,77 @@
 # Drop Install
 
-Download a `.deb` or `.rpm` on Omarchy and an installer opens.
+Download a `.deb` or `.rpm` on [Omarchy](https://omarchy.org) and an installer opens. It looks for a proper Arch or AUR
+package first, and converts the downloaded file only if you say so.
 
-A package icon on the bar lists the watched folders. It starts with Downloads;
-add or remove any folder you like.
+<p align="center"><img src="preview.png" alt="The Drop Install panel with two watched folders, and the installer window offering an AUR package or converting the downloaded file" width="800"></p>
+
+## What you get
+
+- **An installer that opens by itself** when a package lands in a folder you chose. It starts with Downloads.
+- **The better package first.** If the app is in the official repositories or the AUR, that is offered before anything else.
+- **Conversion when there is nothing better.** The file becomes a normal Arch package that `pacman` can remove.
+- **A panel on the bar** to add and remove watched folders. English and Arabic.
+- **No surprises.** Nothing is installed until you choose it in the installer window.
 
 ## Install
 
-```
+```bash
 omarchy plugin add https://github.com/lAvArt/omarchy-drop-install --enable
 ```
 
-## Remove
+A package icon appears on the bar. Click it to see your watched folders.
 
+## How it works
+
+1. You download a package, for example `notes-app_2.4.1_amd64.deb`.
+2. A terminal window opens and shows its name, version and architecture.
+3. If the official repositories or the AUR have the same name, you can pick that instead.
+4. Otherwise, if you agree, the file is unpacked, its libraries are matched to Arch packages, and it is installed as
+   `notes-app-local`. Libraries that can't be found are listed, and you are asked before it goes on.
+
+Only files that arrive while the plugin is running are offered, and subfolders are not watched. If many arrive at once,
+at most three installers open in 30 seconds.
+
+## Before you convert
+
+A converted package is software that Arch has not reviewed. **Only install files you trust.**
+
+- **Setup scripts are never run**, so services and drivers may not work. The installer tells you when a package has them.
+- **It does not update by itself.** Download the new version and install it again.
+- **System files need a second yes.** Services, scheduled jobs, sudo rules, pacman hooks and similar files are listed first.
+- **Setuid programs lose that right**, so an app that relies on it may not work fully.
+- **Your password** is only asked for by `sudo pacman`, or by `yay` for an AUR build, in a window you can read.
+
+## Remove an app
+
+Converted apps end in `-local`:
+
+```bash
+sudo pacman -Rns notes-app-local
 ```
+
+## Remove the plugin
+
+```bash
 omarchy plugin remove io.github.lavart.drop-install
 rm -rf ~/.config/omarchy-drop-install ~/.local/state/omarchy-drop-install
 ```
 
-Apps you installed stay installed. Remove one with `sudo pacman -Rns <name>`.
+The second line deletes the folder list and the record of files already offered. Apps you installed stay installed.
 
-## What happens to a new package
+## Requirements
 
-1. If the same name is in the official repositories or the AUR, those are offered first.
-2. Otherwise, and only if you agree, the file is converted into a local Arch package.
-3. Libraries it needs are matched to Arch packages; any that can't be found are listed.
+- Omarchy 4. Tested on 4.6.2.
+- `inotify-tools`, `gum`, `libarchive` and `base-devel`, plus `yay` for the AUR check.
 
-Only files that arrive while the plugin is running are offered. Subfolders are
-not watched.
+**Plain Arch:** the icon, panel and folder watching need Omarchy. The installer itself uses only the tools above, so
+`bash bin/drop-install install FILE` should work in a terminal, but that is not tested.
 
-## Before you convert
+## Privacy
 
-- A converted package is software Arch has not reviewed. Only install files you trust.
-- Its setup scripts are not run, so services and drivers may not work.
-- It does not update by itself.
-- The plugin asks for your password only through `sudo pacman`, in a terminal you can read.
-
-## Dependencies
-
-`inotify-tools`, `gum`, `libarchive`, `base-devel`, and `yay` for the AUR check.
-No data is sent anywhere except the usual `pacman` and AUR queries.
+No account and no tracking. The plugin goes online only through `pacman` and `yay`: to look up the package name, fetch
+pacman's file list and download what you choose to install.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+[MIT](LICENSE)

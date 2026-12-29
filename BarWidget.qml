@@ -33,6 +33,7 @@ BarWidget {
 
   Process {
     id: lister
+    // The script prints at most 64 KB.
     command: ["bash", root.script, "folders"]
     stdout: StdioCollector {
       onStreamFinished: root.folders = text.split("\n").filter(function(l) { return l !== "" })
@@ -41,11 +42,9 @@ BarWidget {
 
   Process {
     id: changer
-    stderr: StdioCollector { id: changeError }
     onExited: function(code) {
-      var key = changeError.text.trim()
       if (code === 0) field.text = ""
-      else root.errorKey = ["not-a-folder", "unreadable", "duplicate"].indexOf(key) >= 0 ? key : "failed"
+      else root.errorKey = ({ 3: "not-a-folder", 4: "unreadable", 5: "duplicate" })[code] || "failed"
       root.reload()
     }
   }

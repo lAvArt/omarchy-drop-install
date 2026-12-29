@@ -21,6 +21,10 @@ downloads_dir() {
   printf '%s\n' "$d"
 }
 
+# Text that came out of a package or a file name, made safe to print: control
+# characters could otherwise drive the terminal.
+show() { printf '%s' "${1//[[:cntrl:]]/?}"; }
+
 # The folder list is one path per line. It starts with Downloads.
 init() {
   mkdir -p "$CONFIG" "$STATE/queue"
@@ -45,14 +49,15 @@ normalise() {
   realpath -m -- "$p"
 }
 
+# The exit status tells the panel what went wrong.
 add_folder() {
   init
   local dir
-  [[ -n ${1:-} && $1 != *$'\n'* ]] || { echo not-a-folder >&2; return 1; }
+  [[ -n ${1:-} && $1 != *$'\n'* ]] || { echo not-a-folder >&2; return 3; }
   dir=$(normalise "$1")
-  [[ -d $dir && $dir != *$'\n'* ]] || { echo not-a-folder >&2; return 1; }
-  [[ -r $dir && -x $dir ]] || { echo unreadable >&2; return 1; }
-  grep -qxF -- "$dir" "$FOLDERS" && { echo duplicate >&2; return 1; }
+  [[ -d $dir && $dir != *$'\n'* ]] || { echo not-a-folder >&2; return 3; }
+  [[ -r $dir && -x $dir ]] || { echo unreadable >&2; return 4; }
+  grep -qxF -- "$dir" "$FOLDERS" && { echo duplicate >&2; return 5; }
   local -a list
   mapfile -t list <"$FOLDERS"
   save_folders "${list[@]}" "$dir"
@@ -74,10 +79,17 @@ remove_folder() {
 offer() {
   local f=$1 key id
   case ${f,,} in *.deb | *.rpm) ;; *) return 0 ;; esac
-  [[ -f $f && -s $f ]] || return 0
+  [[ -f $f && -s $f && ! -L $f ]] || return 0
   key=$(stat -c '%d:%i:%s:%Y' -- "$f") || return 0
   grep -qxF -- "$key" "$STATE/seen" 2>/dev/null && return 0
+  # A web page can start many downloads at once; it must not open many windows.
+  ((SECONDS - BURST_START < 30)) || { BURST_START=$SECONDS; BURST=0; }
+  ((BURST < 3)) || return 0
+  BURST=$((BURST + 1))
   printf '%s\n' "$key" >>"$STATE/seen"
+  if (($(wc -l <"$STATE/seen") > 1000)); then
+    tail -n 500 "$STATE/seen" >"$STATE/seen.new" && mv -f -- "$STATE/seen.new" "$STATE/seen"
+  fi
   id=$(printf '%s' "$key" | sha256sum | cut -c1-16)
   printf '%s' "$f" >"$STATE/queue/$id"
   # On its own (-f), or the watcher would stand still until the window is closed.
@@ -87,6 +99,7 @@ offer() {
 
 watch() {
   init
+  BURST=0 BURST_START=$SECONDS
   local -a list dirs
   local d path pid changed
   while true; do
@@ -130,6 +143,8 @@ die() { echo "Error: $*" >&2; exit 1; }
 read_rpm_header() {
   local file=$1 at=96 count size data tag type offset _
   be32() { od -An -v -tu4 --endian=big -w16 -j "$1" -N "$2" -- "$file"; }
+  # Text ends at a NUL; the limit is for a file that has none.
+  text_at() { tail -c "+$1" -- "$file" 2>/dev/null | head -c 256 | tr '\0' '\n' | sed -n 1p || true; }
   header_at() {
     [[ $(od -An -tx1 -j "$at" -N 3 -- "$file") == " 8e ad e8" ]] || die "not a valid .rpm file"
     read -r count size < <(be32 $((at + 8)) 8)
@@ -142,9 +157,9 @@ read_rpm_header() {
   header_at
   while read -r tag type offset _; do
     case $tag in
-      1000) IFS= read -r -d '' NAME < <(tail -c +$((data + offset + 1)) -- "$file") ;;
-      1001) IFS= read -r -d '' VERSION < <(tail -c +$((data + offset + 1)) -- "$file") ;;
-      1022) IFS= read -r -d '' ARCH < <(tail -c +$((data + offset + 1)) -- "$file") ;;
+      1000) NAME=$(text_at $((data + offset + 1))) ;;
+      1001) VERSION=$(text_at $((data + offset + 1))) ;;
+      1022) ARCH=$(text_at $((data + offset + 1))) ;;
       # A script, or the program that would run it.
       1023 | 1085) SCRIPTS[preinst]=1 ;;
       1024 | 1086) SCRIPTS[postinst]=1 ;;
@@ -161,18 +176,24 @@ read_metadata() {
   NAME="" VERSION="" ARCH="" MAINT_SCRIPTS=""
   case ${file,,} in
     *.deb)
+      # bsdtar, not ar: it refuses member names that point outside the folder.
       mkdir "$work/deb"
-      (cd "$work/deb" && ar x "$file") || die "not a valid .deb file"
-      local control=("$work"/deb/control.tar*) data=("$work"/deb/data.tar*)
-      [[ -f ${control[0]} && -f ${data[0]} ]] || die "not a valid .deb file"
-      mkdir "$work/control"
-      bsdtar -xf "${control[0]}" -C "$work/control"
-      NAME=$(sed -n 's/^Package: *//p' "$work/control/control" | head -1)
-      VERSION=$(sed -n 's/^Version: *//p' "$work/control/control" | head -1)
-      ARCH=$(sed -n 's/^Architecture: *//p' "$work/control/control" | head -1)
+      bsdtar -xf "$file" -C "$work/deb" --include 'control.tar*' --include 'data.tar*' 2>/dev/null ||
+        die "not a valid .deb file"
+      local control=("$work"/deb/control.tar*) data=("$work"/deb/data.tar*) fields list
+      [[ -f ${control[0]} && ! -L ${control[0]} && -f ${data[0]} && ! -L ${data[0]} ]] ||
+        die "not a valid .deb file"
+      # Read straight from the archive and only so much: nothing is agreed to yet.
+      fields=$(bsdtar -xOf "${control[0]}" --include ./control --include control 2>/dev/null |
+        head -c 65536 | tr -d '\0') || true
+      list=$(bsdtar -tf "${control[0]}" 2>/dev/null | head -c 65536 | tr -d '\0') || true
+      field() { sed -n "s/^$1: *//p" <<<"$fields" | sed -n 1p; }
+      NAME=$(field Package)
+      VERSION=$(field Version)
+      ARCH=$(field Architecture)
       PAYLOAD=${data[0]}
       for s in preinst postinst prerm postrm; do
-        [[ -f $work/control/$s ]] && SCRIPTS[$s]=1
+        ! grep -qxE "(\./)?$s" <<<"$list" || SCRIPTS[$s]=1
       done
       ;;
     *.rpm)
@@ -191,6 +212,7 @@ read_metadata() {
   VERSION=${VERSION#*:}
   VERSION=$(clean "${VERSION//[-~:]/_}" 'A-Za-z0-9._+')
   [[ -n $VERSION ]] || VERSION=0
+  ARCH=$(clean "$ARCH" 'A-Za-z0-9._-')
 }
 
 check_arch() {
@@ -242,8 +264,20 @@ offer_native() {
 extract_payload() {
   local root=$1
   mkdir "$root"
-  # bsdtar refuses ".." paths and writing through symlinks by default.
+  # bsdtar refuses ".." paths and writing through symlinks by default. Without -p
+  # it also drops setuid and setgid rights.
   bsdtar -xf "$PAYLOAD" -C "$root" --no-same-owner || die "extraction failed"
+
+  # pacman reads hidden files at the top of a package as instructions (.INSTALL
+  # runs as root). makepkg refuses them too, but they never get that far.
+  find "$root" -mindepth 1 -maxdepth 1 -name '.*' -exec rm -rf -- {} +
+
+  # The moves below must stay inside the work folder, so none of the folders
+  # involved may be a link to somewhere else.
+  local d
+  for d in usr usr/bin usr/lib; do
+    [[ ! -L $root/$d ]] || die "this package replaces /$d with a link"
+  done
 
   # Arch keeps these as symlinks into /usr, so files must go to the real folder.
   local from to
@@ -255,6 +289,15 @@ extract_payload() {
     cp -a --update=none "$root/$from/." "$root/$to/"
     rm -rf "${root:?}/$from"
   done
+}
+
+# Files that act beyond the app itself, in folders the system reads on its own:
+# pacman hooks, sudo and login rules, services, timers. Setuid programs would be
+# listed too, though unpacking should have left none.
+find_special() {
+  (cd "$1" && find . \( ! -type d -perm /6000 \) -o \( ! -type d -regextype posix-extended -regex \
+    '\./(etc/(sudoers(\.d/.*)?|pam\.d/.*|pacman(\.conf|\.d/.*)|ld\.so\..*|profile(\.d/.*)?|cron.*|systemd/.*|polkit-1/.*|udev/.*|modules-load\.d/.*|modprobe\.d/.*)|usr/share/(libalpm|polkit-1)/.*|usr/lib/(systemd|udev|modules-load\.d|modprobe\.d|sysctl\.d|tmpfiles\.d|sysusers\.d)/.*)' \)) |
+    LC_ALL=C sed 's/^\.//' | tr '\000-\011\013-\037\177' '?' | head -n 40 || true
 }
 
 # Find shared libraries the program needs and the Arch packages that provide them.
@@ -276,12 +319,13 @@ resolve_dependencies() {
   while IFS= read -r -d '' f; do
     [[ $(head -c4 -- "$f" | tr -d '\0') == $'\x7fELF' ]] || continue
     while read -r lib; do
-      needed[$lib]=1
+      [[ -z $lib ]] || needed[$lib]=1
     done < <(readelf -d "$f" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
   done < <(find "$root" -type f -print0)
 
   for lib in "${!needed[@]}"; do
     [[ -n ${bundled[$lib]:-} || -n ${system[$lib]:-} ]] && continue
+    [[ $lib =~ ^[A-Za-z0-9._+@-]+$ ]] || { UNRESOLVED+=("$(show "$lib")"); continue; }
     pkg=$(pacman -F --machinereadable -- "$lib" 2>/dev/null |
       tr '\0' '\t' | awk -F'\t' -v p="usr/lib/$lib" '$4 == p {print $2; exit}') || true
     if [[ -n $pkg ]]; then
@@ -327,7 +371,7 @@ EOF
 
 install_file() {
   ((EUID != 0)) || die "run this as your normal user, not root"
-  [[ -f ${1:-} ]] || die "file not found: ${1:-}"
+  [[ -f ${1:-} ]] || die "file not found: $(show "${1:-}")"
   local file
   file=$(readlink -f -- "$1")
 
@@ -339,7 +383,7 @@ install_file() {
   read_metadata "$file" "$WORK"
   check_arch
 
-  printf 'File:    %s\nPackage: %s %s (%s)\n\n' "${file##*/}" "$NAME" "$VERSION" "$ARCH"
+  printf 'File:    %s\nPackage: %s %s (%s)\n\n' "$(show "${file##*/}")" "$NAME" "$VERSION" "$ARCH"
   if offer_native; then return 0; fi
 
   echo "Converting runs software that Arch has not reviewed."
@@ -349,10 +393,10 @@ install_file() {
 
   extract_payload "$WORK/root"
 
-  local setuid
-  setuid=$(find "$WORK/root" -type f -perm /6000 -printf '/%P\n')
-  if [[ -n $setuid ]]; then
-    printf '\nThese files will run with elevated rights:\n%s\n' "$setuid"
+  local special
+  special=$(find_special "$WORK/root")
+  if [[ -n $special ]]; then
+    printf '\nThese files change how the system works, or run with elevated rights:\n%s\n' "$special"
     gum confirm --default=false "Allow that?" || exit 130
   fi
 
@@ -373,7 +417,7 @@ install_file() {
 
 case ${1:-} in
   watch) watch ;;
-  folders) init; cat -- "$FOLDERS" ;;
+  folders) init; head -c 65536 -- "$FOLDERS" ;;
   add) add_folder "${2:-}" ;;
   remove) remove_folder "${2:-}" ;;
   install) install_file "${2:-}" ;;
