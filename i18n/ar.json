@@ -1,0 +1,11 @@
+{
+  "tooltip": "Drop Install: المجلدات المراقَبة",
+  "title": "المجلدات المراقَبة",
+  "empty": "لا توجد مجلدات مراقَبة.",
+  "remove": "إزالة",
+  "placeholder": "أضف مجلدًا، مثل ‎~/Desktop",
+  "error.not-a-folder": "هذا المجلد غير موجود.",
+  "error.unreadable": "ليست لديك صلاحية قراءة هذا المجلد.",
+  "error.duplicate": "هذا المجلد مراقَب بالفعل.",
+  "error.failed": "تعذّر تغيير القائمة."
+}

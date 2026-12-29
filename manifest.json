@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.lavart.drop-install",
+  "name": "Drop Install",
+  "version": "0.1.0",
+  "author": "lAvArt Studio",
+  "license": "MIT",
+  "description": "Download a .deb or .rpm into a folder you choose and an installer opens: repository or AUR build first, local conversion if you agree.",
+  "kinds": ["service", "bar-widget"],
+  "keepLoaded": true,
+  "entryPoints": { "service": "Service.qml", "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Drop Install",
+    "description": "Choose which folders open an installer for .deb and .rpm files.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

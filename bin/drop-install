@@ -1,0 +1,382 @@
+#!/bin/bash
+# Drop Install backend: watch chosen folders and offer to install .deb and .rpm files.
+#
+#   drop-install watch                 run by the plugin's service
+#   drop-install folders               list watched folders
+#   drop-install add|remove FOLDER
+#   drop-install install FILE          install one package (in a terminal)
+#   drop-install queued ID             same, for a file the watcher found
+
+set -euo pipefail
+
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-drop-install"
+FOLDERS="$CONFIG/folders"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-drop-install"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+
+downloads_dir() {
+  local d=""
+  command -v xdg-user-dir >/dev/null && d=$(xdg-user-dir DOWNLOAD)
+  [[ -n $d && $d != "$HOME" ]] || d="$HOME/Downloads"
+  printf '%s\n' "$d"
+}
+
+# The folder list is one path per line. It starts with Downloads.
+init() {
+  mkdir -p "$CONFIG" "$STATE/queue"
+  [[ -f $FOLDERS ]] || downloads_dir >"$FOLDERS"
+}
+
+# Written beside the list, then renamed, so the watcher sees one complete change.
+save_folders() {
+  local tmp
+  tmp=$(mktemp "$CONFIG/.folders.XXXXXX")
+  (($#)) && printf '%s\n' "$@" >"$tmp"
+  mv -f -- "$tmp" "$FOLDERS"
+}
+
+normalise() {
+  local p=$1
+  p=${p#file://}
+  # A literal tilde typed into the panel, expanded here.
+  # shellcheck disable=SC2088
+  [[ $p == "~" || $p == "~/"* ]] && p=$HOME${p:1}
+  [[ $p == /* ]] || p=$HOME/$p
+  realpath -m -- "$p"
+}
+
+add_folder() {
+  init
+  local dir
+  [[ -n ${1:-} && $1 != *$'\n'* ]] || { echo not-a-folder >&2; return 1; }
+  dir=$(normalise "$1")
+  [[ -d $dir && $dir != *$'\n'* ]] || { echo not-a-folder >&2; return 1; }
+  [[ -r $dir && -x $dir ]] || { echo unreadable >&2; return 1; }
+  grep -qxF -- "$dir" "$FOLDERS" && { echo duplicate >&2; return 1; }
+  local -a list
+  mapfile -t list <"$FOLDERS"
+  save_folders "${list[@]}" "$dir"
+}
+
+remove_folder() {
+  init
+  local -a list keep=()
+  local d
+  mapfile -t list <"$FOLDERS"
+  for d in "${list[@]}"; do
+    [[ $d == "${1:-}" ]] || keep+=("$d")
+  done
+  save_folders "${keep[@]}"
+}
+
+# Open the installer for a new package. The path goes through a queue file, so a
+# downloaded file's name never becomes part of a command line.
+offer() {
+  local f=$1 key id
+  case ${f,,} in *.deb | *.rpm) ;; *) return 0 ;; esac
+  [[ -f $f && -s $f ]] || return 0
+  key=$(stat -c '%d:%i:%s:%Y' -- "$f") || return 0
+  grep -qxF -- "$key" "$STATE/seen" 2>/dev/null && return 0
+  printf '%s\n' "$key" >>"$STATE/seen"
+  id=$(printf '%s' "$key" | sha256sum | cut -c1-16)
+  printf '%s' "$f" >"$STATE/queue/$id"
+  # On its own (-f), or the watcher would stand still until the window is closed.
+  setsid -f omarchy-launch-floating-terminal-with-presentation \
+    "$(printf 'bash %q queued %q' "$SELF" "$id")" </dev/null >/dev/null 2>&1 3<&- || true
+}
+
+watch() {
+  init
+  local -a list dirs
+  local d path pid changed
+  while true; do
+    dirs=("$CONFIG")
+    mapfile -t list <"$FOLDERS"
+    for d in "${list[@]}"; do
+      [[ -d $d && -r $d ]] && dirs+=("$d")
+    done
+    exec 3< <(exec setpriv --pdeathsig TERM inotifywait -m -q \
+      -e close_write -e moved_to --format '%w%f' -- "${dirs[@]}")
+    pid=$!
+    changed=
+    while IFS= read -r path <&3; do
+      [[ $path == "$FOLDERS" ]] && { changed=1; break; }
+      offer "$path"
+    done
+    kill "$pid" 2>/dev/null || true
+    exec 3<&-
+    # Only slow down when inotifywait itself failed; a new list is watched at once.
+    [[ -n $changed ]] || sleep 1
+  done
+}
+
+queued() {
+  local id=${1:-} f
+  [[ $id =~ ^[0-9a-f]{16}$ && -f $STATE/queue/$id ]] || { echo "Nothing to install." >&2; exit 1; }
+  f=$(<"$STATE/queue/$id")
+  rm -f -- "$STATE/queue/$id"
+  install_file "$f"
+}
+
+# Keep only characters that are safe inside a PKGBUILD, which bash will source.
+clean() { printf '%s' "$1" | tr -cd "$2"; }
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+# Read name, version, architecture and scripts from the .rpm itself, since the
+# file name is often shortened (zoom_x86_64.rpm). Layout: a 96-byte lead, the
+# signature header, padding to 8 bytes, then the main header. A header is magic,
+# entry count, data size, 16-byte entries (tag, type, offset, count) and the data.
+read_rpm_header() {
+  local file=$1 at=96 count size data tag type offset _
+  be32() { od -An -v -tu4 --endian=big -w16 -j "$1" -N "$2" -- "$file"; }
+  header_at() {
+    [[ $(od -An -tx1 -j "$at" -N 3 -- "$file") == " 8e ad e8" ]] || die "not a valid .rpm file"
+    read -r count size < <(be32 $((at + 8)) 8)
+    ((count > 0 && count < 65536 && size < 268435456)) || die "not a valid .rpm file"
+    data=$((at + 16 + count * 16))
+  }
+  [[ $(od -An -tx1 -N 4 -- "$file") == " ed ab ee db" ]] || die "not a valid .rpm file"
+  header_at
+  at=$(((data + size + 7) / 8 * 8))
+  header_at
+  while read -r tag type offset _; do
+    case $tag in
+      1000) IFS= read -r -d '' NAME < <(tail -c +$((data + offset + 1)) -- "$file") ;;
+      1001) IFS= read -r -d '' VERSION < <(tail -c +$((data + offset + 1)) -- "$file") ;;
+      1022) IFS= read -r -d '' ARCH < <(tail -c +$((data + offset + 1)) -- "$file") ;;
+      # A script, or the program that would run it.
+      1023 | 1085) SCRIPTS[preinst]=1 ;;
+      1024 | 1086) SCRIPTS[postinst]=1 ;;
+      1025 | 1087) SCRIPTS[prerm]=1 ;;
+      1026 | 1088) SCRIPTS[postrm]=1 ;;
+    esac
+  done < <(be32 $((at + 16)) $((count * 16)))
+}
+
+read_metadata() {
+  local file=$1 work=$2
+  local s
+  local -A SCRIPTS=()
+  NAME="" VERSION="" ARCH="" MAINT_SCRIPTS=""
+  case ${file,,} in
+    *.deb)
+      mkdir "$work/deb"
+      (cd "$work/deb" && ar x "$file") || die "not a valid .deb file"
+      local control=("$work"/deb/control.tar*) data=("$work"/deb/data.tar*)
+      [[ -f ${control[0]} && -f ${data[0]} ]] || die "not a valid .deb file"
+      mkdir "$work/control"
+      bsdtar -xf "${control[0]}" -C "$work/control"
+      NAME=$(sed -n 's/^Package: *//p' "$work/control/control" | head -1)
+      VERSION=$(sed -n 's/^Version: *//p' "$work/control/control" | head -1)
+      ARCH=$(sed -n 's/^Architecture: *//p' "$work/control/control" | head -1)
+      PAYLOAD=${data[0]}
+      for s in preinst postinst prerm postrm; do
+        [[ -f $work/control/$s ]] && SCRIPTS[$s]=1
+      done
+      ;;
+    *.rpm)
+      read_rpm_header "$file"
+      PAYLOAD=$file
+      ;;
+    *) die "only .deb and .rpm files are supported" ;;
+  esac
+
+  for s in preinst postinst prerm postrm; do
+    [[ -n ${SCRIPTS[$s]:-} ]] && MAINT_SCRIPTS+="$s "
+  done
+  NAME=$(clean "${NAME,,}" 'a-z0-9@._+-')
+  while [[ $NAME == [-.]* ]]; do NAME=${NAME:1}; done
+  [[ -n $NAME ]] || die "could not read the package name"
+  VERSION=${VERSION#*:}
+  VERSION=$(clean "${VERSION//[-~:]/_}" 'A-Za-z0-9._+')
+  [[ -n $VERSION ]] || VERSION=0
+}
+
+check_arch() {
+  local machine
+  machine=$(uname -m)
+  case $ARCH in
+    all | noarch) PKGARCH=any ;;
+    amd64 | x86_64) [[ $machine == x86_64 ]] || die "this package is for x86_64"; PKGARCH=x86_64 ;;
+    arm64 | aarch64) [[ $machine == aarch64 ]] || die "this package is for ARM64"; PKGARCH=aarch64 ;;
+    # Unknown label (often a file name without one): let the ELF check decide.
+    *) PKGARCH=$machine ;;
+  esac
+}
+
+# Prefer a maintained build over converting. Returns 0 if something was installed.
+# Runs inside an "if", where set -e does not apply, so a failed install exits by hand.
+offer_native() {
+  local -a labels=() cmds=()
+  local n
+  if pacman -Si -- "$NAME" >/dev/null 2>&1; then
+    labels+=("Official repository: $NAME (recommended)")
+    cmds+=("repo:$NAME")
+  fi
+  if command -v yay >/dev/null; then
+    for n in "$NAME-bin" "$NAME"; do
+      if [[ -n $(yay -Sia -- "$n" 2>/dev/null) ]]; then
+        labels+=("AUR (community maintained): $n")
+        cmds+=("aur:$n")
+      fi
+    done
+  fi
+  ((${#labels[@]})) || return 1
+
+  labels+=("Convert the downloaded file anyway")
+  local pick i
+  pick=$(gum choose --header "Found other ways to install $NAME" "${labels[@]}") || exit 130
+  for i in "${!cmds[@]}"; do
+    [[ $pick == "${labels[$i]}" ]] || continue
+    case ${cmds[$i]} in
+      repo:*) sudo pacman -S -- "${cmds[$i]#repo:}" || exit ;;
+      # yay shows the PKGBUILD for review before building.
+      aur:*) yay -S -- "${cmds[$i]#aur:}" || exit ;;
+    esac
+    return 0
+  done
+  return 1
+}
+
+extract_payload() {
+  local root=$1
+  mkdir "$root"
+  # bsdtar refuses ".." paths and writing through symlinks by default.
+  bsdtar -xf "$PAYLOAD" -C "$root" --no-same-owner || die "extraction failed"
+
+  # Arch keeps these as symlinks into /usr, so files must go to the real folder.
+  local from to
+  for from in bin:usr/bin sbin:usr/bin usr/sbin:usr/bin lib:usr/lib lib64:usr/lib usr/lib64:usr/lib; do
+    to=${from#*:}
+    from=${from%:*}
+    [[ -d $root/$from && ! -L $root/$from ]] || continue
+    mkdir -p "$root/$to"
+    cp -a --update=none "$root/$from/." "$root/$to/"
+    rm -rf "${root:?}/$from"
+  done
+}
+
+# Find shared libraries the program needs and the Arch packages that provide them.
+# Uses readelf, never ldd: ldd can execute code from an untrusted binary.
+resolve_dependencies() {
+  local root=$1 f lib pkg
+  DEPENDS=()
+  UNRESOLVED=()
+  local -A bundled=() system=() needed=() chosen=()
+
+  while IFS= read -r -d '' f; do
+    bundled[${f##*/}]=1
+  done < <(find "$root" \( -type f -o -type l \) -name '*.so*' -print0)
+
+  while read -r lib; do
+    system[$lib]=1
+  done < <(ldconfig -p | awk '/=>/ {print $1}')
+
+  while IFS= read -r -d '' f; do
+    [[ $(head -c4 -- "$f" | tr -d '\0') == $'\x7fELF' ]] || continue
+    while read -r lib; do
+      needed[$lib]=1
+    done < <(readelf -d "$f" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+  done < <(find "$root" -type f -print0)
+
+  for lib in "${!needed[@]}"; do
+    [[ -n ${bundled[$lib]:-} || -n ${system[$lib]:-} ]] && continue
+    pkg=$(pacman -F --machinereadable -- "$lib" 2>/dev/null |
+      tr '\0' '\t' | awk -F'\t' -v p="usr/lib/$lib" '$4 == p {print $2; exit}') || true
+    if [[ -n $pkg ]]; then
+      chosen[$pkg]=1
+    else
+      UNRESOLVED+=("$lib")
+    fi
+  done
+  ((${#chosen[@]})) && DEPENDS=("${!chosen[@]}")
+  return 0
+}
+
+build_and_install() {
+  local work=$1 root=$1/root pkgname="$NAME-local" deps=""
+  ((${#DEPENDS[@]})) && deps=$(printf "'%s' " "${DEPENDS[@]}")
+
+  cat >"$work/PKGBUILD" <<EOF
+pkgname='$pkgname'
+pkgver='$VERSION'
+pkgrel=1
+pkgdesc='Converted locally from a downloaded package'
+arch=('$PKGARCH')
+license=('unknown')
+depends=($deps)
+provides=('$NAME')
+conflicts=('$NAME')
+options=('!strip' '!debug')
+package() {
+  cp -a "\$startdir/root/." "\$pkgdir/"
+}
+EOF
+
+  (cd "$work" && PKGDEST="$work/out" BUILDDIR="$work/build" PKGEXT=.pkg.tar.zst \
+    makepkg --force --nodeps --noconfirm) || die "building the package failed"
+
+  # Install dependencies first so they are not marked as explicitly installed.
+  ((${#DEPENDS[@]})) && sudo pacman -S --needed --asdeps -- "${DEPENDS[@]}"
+  sudo pacman -U -- "$work"/out/*.pkg.tar.zst
+  echo
+  echo "Installed as $pkgname. Remove it with: sudo pacman -Rns $pkgname"
+  echo "It will not update by itself."
+}
+
+install_file() {
+  ((EUID != 0)) || die "run this as your normal user, not root"
+  [[ -f ${1:-} ]] || die "file not found: ${1:-}"
+  local file
+  file=$(readlink -f -- "$1")
+
+  WORK=$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/drop-install.XXXXXX")
+  # Closing the window sends HUP; leaving through exit clears the work folder then too.
+  trap 'exit 130' HUP INT TERM
+  trap 'rm -rf -- "$WORK"' EXIT
+
+  read_metadata "$file" "$WORK"
+  check_arch
+
+  printf 'File:    %s\nPackage: %s %s (%s)\n\n' "${file##*/}" "$NAME" "$VERSION" "$ARCH"
+  if offer_native; then return 0; fi
+
+  echo "Converting runs software that Arch has not reviewed."
+  echo "Only continue if you trust where this file came from."
+  [[ -z $MAINT_SCRIPTS ]] || echo "Note: its setup scripts will NOT be run: $MAINT_SCRIPTS"
+  gum confirm --default=false "Convert and install $NAME?" || exit 130
+
+  extract_payload "$WORK/root"
+
+  local setuid
+  setuid=$(find "$WORK/root" -type f -perm /6000 -printf '/%P\n')
+  if [[ -n $setuid ]]; then
+    printf '\nThese files will run with elevated rights:\n%s\n' "$setuid"
+    gum confirm --default=false "Allow that?" || exit 130
+  fi
+
+  if ! compgen -G '/var/lib/pacman/sync/*.files' >/dev/null; then
+    echo "Downloading the file list used to find dependencies..."
+    sudo pacman -Fy
+  fi
+  echo "Checking dependencies..."
+  resolve_dependencies "$WORK/root"
+  if ((${#UNRESOLVED[@]})); then
+    printf '\nNo package found for these libraries, so the app may not start:\n'
+    printf '  %s\n' "${UNRESOLVED[@]}"
+    gum confirm --default=false "Install anyway?" || exit 130
+  fi
+
+  build_and_install "$WORK"
+}
+
+case ${1:-} in
+  watch) watch ;;
+  folders) init; cat -- "$FOLDERS" ;;
+  add) add_folder "${2:-}" ;;
+  remove) remove_folder "${2:-}" ;;
+  install) install_file "${2:-}" ;;
+  queued) queued "${2:-}" ;;
+  *) echo "Usage: drop-install watch|folders|add|remove|install|queued" >&2; exit 2 ;;
+esac

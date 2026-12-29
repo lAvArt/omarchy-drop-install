@@ -1,0 +1,11 @@
+{
+  "tooltip": "Drop Install: watched folders",
+  "title": "Watched folders",
+  "empty": "No folders are watched.",
+  "remove": "Remove",
+  "placeholder": "Add a folder, e.g. ~/Desktop",
+  "error.not-a-folder": "That folder does not exist.",
+  "error.unreadable": "You don't have permission to read that folder.",
+  "error.duplicate": "That folder is already watched.",
+  "error.failed": "The list could not be changed."
+}
