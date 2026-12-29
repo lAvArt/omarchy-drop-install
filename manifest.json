@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.lavart.drop-install",
   "name": "Drop Install",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "author": "lAvArt Studio",
   "license": "MIT",
   "description": "Download a .deb or .rpm into a folder you choose and an installer opens: repository or AUR build first, local conversion if you agree.",

@@ -18,7 +18,6 @@ SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 MAX_FILE=$((2 * 1024 ** 3))     # the file itself
 MAX_UNPACKED=$((8 * 1024 ** 3)) # everything in it, unpacked
 MAX_ENTRIES=200000
-DEADLINE=0
 
 downloads_dir() {
   local d=""
@@ -142,18 +141,86 @@ clean() { printf '%s' "$1" | tr -cd "$2"; }
 
 die() { echo "Error: $*" >&2; exit 1; }
 
-# Everything up to the next question shares one time limit, in seconds.
-allow_time() { DEADLINE=$((SECONDS + $1)); }
-in_time() { ((SECONDS < DEADLINE)) || die "this package takes too long to process"; }
-limited() {
-  in_time
-  timeout --foreground -k 5 "$((DEADLINE - SECONDS))" "$@"
+# Everything that asks nothing (reading, unpacking, checking, building) runs in stages.
+#   stage SECONDS WHAT COMMAND...
+# A stage is a process group of its own. When its time is up the whole group is
+# stopped, with every program it started, and the script goes on only once the group
+# is empty. The script itself just waits, so closing the window is noticed at once.
+# Questions, sudo and yay installs are not stages: those need the terminal.
+stage() {
+  local seconds=$1 what=$2 job timer status=0
+  shift 2
+  start_group "$@"
+  job=$GROUP
+  start_group sleep "$seconds"
+  timer=$GROUP
+  while kill -0 "$job" 2>/dev/null && kill -0 "$timer" 2>/dev/null; do
+    wait -n "$job" "$timer" || sleep 0.05
+  done
+  if kill -0 "$job" 2>/dev/null; then
+    echo "Error: $what took too long" >&2
+    stop_group "$job" TERM || die "$what is still running"
+    status=1
+  else
+    # Normally empty by now; this is for programs left in the background.
+    stop_group "$job" || die "$what is still running"
+    wait "$job" || status=$?
+  fi
+  stop_group "$timer" TERM || true
+  ((status == 0)) || exit 1
 }
-# The same for programs that parse the package, with limits on memory and file size.
+
+# Job control is what gives a background command its own group. The group is noted
+# before the command starts, so cleanup always knows about it.
+start_group() {
+  set -m
+  (
+    set +m
+    : >"$WORK/groups/$BASHPID" || exit 1
+    "$@"
+  ) </dev/null &
+  GROUP=$!
+  set +m
+}
+
+# Returns once nothing in the group is alive: a second to finish, then by force.
+stop_group() {
+  local n
+  [[ -z ${2:-} ]] || kill -s "$2" -- "-$1" 2>/dev/null || true
+  for ((n = 0; n < 200; n++)); do
+    if ! kill -0 -- "-$1" 2>/dev/null; then
+      rm -f -- "$WORK/groups/$1"
+      return 0
+    fi
+    ((n < 20)) || kill -s KILL -- "-$1" 2>/dev/null || true
+    sleep 0.05
+  done
+  return 1
+}
+
+# On every way out: stop the groups that are left, then remove the work folder.
+# Removing "groups" succeeds only when it is empty, and after that none can start.
+cleanup() {
+  trap '' HUP INT TERM
+  local g
+  while [[ -d $WORK/groups ]] && ! rmdir -- "$WORK/groups" 2>/dev/null; do
+    for g in "$WORK"/groups/*; do
+      g=${g##*/}
+      [[ $g =~ ^[0-9]+$ ]] || continue
+      if ! stop_group "$g" TERM; then
+        echo "A program is still running, so this folder was kept: $WORK" >&2
+        return 0
+      fi
+    done
+  done
+  rm -rf -- "$WORK"
+}
+
+# For programs that parse the package: limits on memory and file size.
 bounded() {
   (
     ulimit -v $((4 * 1024 ** 2)) -f $((MAX_UNPACKED / 1024))
-    limited "$@"
+    exec "$@"
   )
 }
 
@@ -170,7 +237,7 @@ take_copy() {
   size=$(stat -L -c %s -- "$1") || die "cannot read the file"
   ((size <= MAX_FILE)) || die "the file is larger than 2 GB"
   need_space "$size"
-  (umask 077 && limited head -c "$((MAX_FILE + 1))" -- "$1" >"$2") || die "cannot read the file"
+  (umask 077 && head -c "$((MAX_FILE + 1))" -- "$1" >"$2") || die "cannot read the file"
   size=$(stat -c %s -- "$2")
   ((size > 0 && size <= MAX_FILE)) || die "the file is empty or larger than 2 GB"
   chmod 400 -- "$2"
@@ -181,7 +248,7 @@ take_copy() {
 # signature header, padding to 8 bytes, then the main header. A header is magic,
 # entry count, data size, 16-byte entries (tag, type, offset, count) and the data.
 read_rpm_header() {
-  local file=$1 at=96 count size data tag type offset _
+  local file=$1 at=96 count size data tag offset _
   local -A seen=()
   be32() { od -An -v -tu4 --endian=big -w16 -j "$1" -N "$2" -- "$file"; }
   # Text ends at a NUL; the limit is for a file that has none.
@@ -196,7 +263,7 @@ read_rpm_header() {
   header_at
   at=$(((data + size + 7) / 8 * 8))
   header_at
-  while read -r tag type offset _; do
+  while read -r tag _ offset _; do
     # Each tag appears once in a real package.
     [[ -z ${seen[$tag]:-} ]] || continue
     seen[$tag]=1
@@ -221,7 +288,6 @@ split_deb() {
   total=$(stat -c %s -- "$file")
   [[ $(head -c 8 -- "$file" | tr -d '\0') == '!<arch>' ]] || die "not a valid .deb file"
   for ((n = 0; n < 16 && at + 60 <= total; n++)); do
-    in_time
     header=$(tail -c "+$((at + 1))" -- "$file" 2>/dev/null | head -c 60 | tr '\0' '?') || true
     name=${header:0:16} size=${header:48:10}
     name=${name%%[ /]*} size=${size%% *}
@@ -283,6 +349,14 @@ read_metadata() {
   ARCH=$(clean "$ARCH" 'A-Za-z0-9._-')
 }
 
+# First stage: the private copy and what it says about itself.
+read_package() {
+  take_copy "$1" "$2"
+  read_metadata "$2" "$WORK"
+  check_arch
+  printf '%s\0' "$NAME" "$VERSION" "$ARCH" "$PKGARCH" "$PAYLOAD" "$MAINT_SCRIPTS"
+}
+
 check_arch() {
   local machine
   machine=$(uname -m)
@@ -295,23 +369,28 @@ check_arch() {
   esac
 }
 
+# Is there a maintained build? Prints repo:NAME and aur:NAME lines.
+find_native() {
+  local n
+  ! timeout --foreground -k 2 30 pacman -Si -- "$NAME" >/dev/null 2>&1 || echo "repo:$NAME"
+  command -v yay >/dev/null || return 0
+  for n in "$NAME-bin" "$NAME"; do
+    [[ -z $(timeout --foreground -k 2 30 yay -Sia -- "$n" 2>/dev/null | head -c 4096) ]] || echo "aur:$n"
+  done
+}
+
 # Prefer a maintained build over converting. Returns 0 if something was installed.
 # Runs inside an "if", where set -e does not apply, so a failed install exits by hand.
 offer_native() {
   local -a labels=() cmds=()
   local n
-  if timeout --foreground 30 pacman -Si -- "$NAME" >/dev/null 2>&1; then
-    labels+=("Official repository: $NAME (recommended)")
-    cmds+=("repo:$NAME")
-  fi
-  if command -v yay >/dev/null; then
-    for n in "$NAME-bin" "$NAME"; do
-      if [[ -n $(timeout --foreground 30 yay -Sia -- "$n" 2>/dev/null | head -c 4096) ]]; then
-        labels+=("AUR (community maintained): $n")
-        cmds+=("aur:$n")
-      fi
-    done
-  fi
+  mapfile -t cmds <"$WORK/native"
+  for n in "${cmds[@]}"; do
+    case $n in
+      repo:*) labels+=("Official repository: ${n#*:} (recommended)") ;;
+      aur:*) labels+=("AUR (community maintained): ${n#*:}") ;;
+    esac
+  done
   ((${#labels[@]})) || return 1
 
   labels+=("Convert the downloaded file anyway")
@@ -381,7 +460,7 @@ extract_payload() {
 #   - places that control accounts, sudo, logins or pacman, /usr/local (its programs
 #     replace the system's), anything outside /etc /opt /srv /usr /var, special file
 #     types, and links to elsewhere: refused
-#   - everything else: put in ASK, which the user has to allow
+#   - everything else: printed, and the user has to allow it
 check_files() {
   local root=$1 dir own="" result
   for dir in usr/lib usr/libexec usr/share; do
@@ -392,7 +471,7 @@ check_files() {
     fi
   done
   result=$(find "$root" -mindepth 1 \( ! -type d -o -empty \) -printf '%y\0%m\0%P\0%l\0' |
-    LC_ALL=C limited gawk -v own="$own" '
+    LC_ALL=C gawk -v own="$own" '
       BEGIN {
         RS = "\0"
         owned = split(own, mine, " ")
@@ -443,16 +522,21 @@ check_files() {
         }
       }') || [[ $result == refuse* ]] || die "could not check the files in this package"
   [[ $result == ok* ]] || die "${result#refuse }"
-  ASK=${result#ok}
-  ASK=${ASK#$'\n'}
+  result=${result#ok}
+  printf '%s' "${result#$'\n'}"
+}
+
+# Second stage. Prints the places that need a yes.
+unpack() {
+  extract_payload "$1"
+  check_files "$1"
 }
 
 # Find shared libraries the program needs and the Arch packages that provide them.
 # Uses readelf, never ldd: ldd can execute code from an untrusted binary.
+# Prints "package NAME" and "missing LIBRARY" lines.
 resolve_dependencies() {
   local root=$1 f lib pkg
-  DEPENDS=()
-  UNRESOLVED=()
   local -A bundled=() system=() needed=() chosen=()
 
   while IFS= read -r -d '' f; do
@@ -464,7 +548,6 @@ resolve_dependencies() {
   done < <(ldconfig -p | awk '/=>/ {print $1}')
 
   while IFS= read -r -d '' f; do
-    in_time
     [[ $(head -c4 -- "$f" | tr -d '\0') == $'\x7fELF' ]] || continue
     while read -r lib; do
       [[ -z $lib ]] || needed[$lib]=1
@@ -472,27 +555,26 @@ resolve_dependencies() {
   done < <(find "$root" -type f -print0)
 
   for lib in "${!needed[@]}"; do
-    in_time
     [[ -n ${bundled[$lib]:-} || -n ${system[$lib]:-} ]] && continue
-    [[ $lib =~ ^[A-Za-z0-9._+@-]+$ ]] || { UNRESOLVED+=("$(show "$lib")"); continue; }
-    pkg=$(limited pacman -F --machinereadable -- "$lib" 2>/dev/null |
+    [[ $lib =~ ^[A-Za-z0-9._+@-]+$ ]] || { echo "missing $(show "$lib")"; continue; }
+    pkg=$(pacman -F --machinereadable -- "$lib" 2>/dev/null |
       tr '\0' '\t' | awk -F'\t' -v p="usr/lib/$lib" '$4 == p {print $2; exit}') || true
     if [[ -n $pkg ]]; then
       chosen[$pkg]=1
     else
-      UNRESOLVED+=("$lib")
+      echo "missing $lib"
     fi
   done
-  ((${#chosen[@]})) && DEPENDS=("${!chosen[@]}")
-  return 0
+  ((${#chosen[@]} == 0)) || printf 'package %s\n' "${!chosen[@]}"
 }
 
-build_and_install() {
-  local work=$1 root=$1/root pkgname="$NAME-local" deps=""
-  ((${#DEPENDS[@]})) && deps=$(printf "'%s' " "${DEPENDS[@]}")
+# Last stage: makepkg, with every program it starts.
+build() {
+  local work=$1 deps=""
+  ((${#DEPENDS[@]} == 0)) || deps=$(printf "'%s' " "${DEPENDS[@]}")
 
   cat >"$work/PKGBUILD" <<EOF
-pkgname='$pkgname'
+pkgname='$NAME-local'
 pkgver='$VERSION'
 pkgrel=1
 pkgdesc='Converted locally from a downloaded package'
@@ -507,9 +589,13 @@ package() {
 }
 EOF
 
-  (cd "$work" && PKGDEST="$work/out" BUILDDIR="$work/build" PKGEXT=.pkg.tar.zst \
-    limited makepkg --force --nodeps --noconfirm) || die "building the package failed"
+  cd "$work"
+  PKGDEST="$work/out" BUILDDIR="$work/build" PKGEXT=.pkg.tar.zst \
+    makepkg --force --nodeps --noconfirm || die "building the package failed"
+}
 
+install_built() {
+  local work=$1 pkgname="$NAME-local"
   # Install dependencies first so they are not marked as explicitly installed.
   ((${#DEPENDS[@]})) && sudo pacman -S --needed --asdeps -- "${DEPENDS[@]}"
   sudo pacman -U -- "$work"/out/*.pkg.tar.zst
@@ -521,22 +607,25 @@ EOF
 install_file() {
   ((EUID != 0)) || die "run this as your normal user, not root"
   [[ -f ${1:-} ]] || die "file not found: $(show "${1:-}")"
-  local file ext
+  local file ext ask
+  local -a meta
   ext=${1##*.}
   case ${ext,,} in deb | rpm) ;; *) die "only .deb and .rpm files are supported" ;; esac
 
   WORK=$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/drop-install.XXXXXX")
   # Closing the window sends HUP; leaving through exit clears the work folder then too.
   trap 'exit 130' HUP INT TERM
-  trap 'rm -rf -- "$WORK"' EXIT
+  trap cleanup EXIT
+  mkdir "$WORK/groups"
 
-  allow_time 120
   file=$WORK/package.${ext,,}
-  take_copy "$1" "$file"
-  read_metadata "$file" "$WORK"
-  check_arch
+  stage 120 "reading the package" read_package "$1" "$file" >"$WORK/meta"
+  mapfile -d '' -t meta <"$WORK/meta"
+  ((${#meta[@]} == 6)) || die "could not read the package"
+  NAME=${meta[0]} VERSION=${meta[1]} ARCH=${meta[2]} PKGARCH=${meta[3]} PAYLOAD=${meta[4]} MAINT_SCRIPTS=${meta[5]}
 
   printf 'File:    %s\nPackage: %s %s (%s)\n\n' "$(show "${1##*/}")" "$NAME" "$VERSION" "$ARCH"
+  stage 120 "looking for other builds" find_native >"$WORK/native"
   if offer_native; then return 0; fi
 
   echo "Converting runs software that Arch has not reviewed."
@@ -544,11 +633,10 @@ install_file() {
   [[ -z $MAINT_SCRIPTS ]] || echo "Note: its setup scripts will NOT be run: $MAINT_SCRIPTS"
   gum confirm --default=false "Convert and install $NAME?" || exit 130
 
-  allow_time 900
-  extract_payload "$WORK/root"
-  check_files "$WORK/root"
-  if [[ -n $ASK ]]; then
-    printf '\nThese go outside the usual app folders and may change how the system works:\n%s\n' "$ASK"
+  stage 900 "unpacking" unpack "$WORK/root" >"$WORK/ask"
+  ask=$(<"$WORK/ask")
+  if [[ -n $ask ]]; then
+    printf '\nThese go outside the usual app folders and may change how the system works:\n%s\n' "$ask"
     gum confirm --default=false "Allow that?" || exit 130
   fi
 
@@ -557,16 +645,17 @@ install_file() {
     sudo pacman -Fy
   fi
   echo "Checking dependencies..."
-  allow_time 600
-  resolve_dependencies "$WORK/root"
+  stage 600 "checking dependencies" resolve_dependencies "$WORK/root" >"$WORK/libs"
+  mapfile -t DEPENDS < <(sed -n 's/^package //p' "$WORK/libs")
+  mapfile -t UNRESOLVED < <(sed -n 's/^missing //p' "$WORK/libs")
   if ((${#UNRESOLVED[@]})); then
     printf '\nNo package found for these libraries, so the app may not start:\n'
     printf '  %s\n' "${UNRESOLVED[@]}"
     gum confirm --default=false "Install anyway?" || exit 130
   fi
 
-  allow_time 1800
-  build_and_install "$WORK"
+  stage 1800 "building the package" build "$WORK"
+  install_built "$WORK"
 }
 
 case ${1:-} in

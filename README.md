@@ -44,6 +44,7 @@ A converted package is software that Arch has not reviewed. **Only install files
 - **Some packages are refused**: those that touch sudo, login, account or pacman files, `/usr/local`, or anything outside
   `/etc`, `/opt`, `/srv`, `/usr` and `/var`.
 - **There are limits**: 2 GB for the file, 8 GB and 200,000 files unpacked, and a time limit on each step before pacman runs.
+  When time is up, or when you close the window, every program the step started is stopped.
 - **Setuid programs lose that right**, so an app that relies on it may not work fully.
 - **Your password** is only asked for by `sudo pacman`, or by `yay` for an AUR build, in a window you can read.
 
