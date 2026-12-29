@@ -14,6 +14,12 @@ FOLDERS="$CONFIG/folders"
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-drop-install"
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 
+# Limits for a downloaded package, which may be built to fill the disk or never end.
+MAX_FILE=$((2 * 1024 ** 3))     # the file itself
+MAX_UNPACKED=$((8 * 1024 ** 3)) # everything in it, unpacked
+MAX_ENTRIES=200000
+DEADLINE=0
+
 downloads_dir() {
   local d=""
   command -v xdg-user-dir >/dev/null && d=$(xdg-user-dir DOWNLOAD)
@@ -136,12 +142,47 @@ clean() { printf '%s' "$1" | tr -cd "$2"; }
 
 die() { echo "Error: $*" >&2; exit 1; }
 
+# Everything up to the next question shares one time limit, in seconds.
+allow_time() { DEADLINE=$((SECONDS + $1)); }
+in_time() { ((SECONDS < DEADLINE)) || die "this package takes too long to process"; }
+limited() {
+  in_time
+  timeout --foreground -k 5 "$((DEADLINE - SECONDS))" "$@"
+}
+# The same for programs that parse the package, with limits on memory and file size.
+bounded() {
+  (
+    ulimit -v $((4 * 1024 ** 2)) -f $((MAX_UNPACKED / 1024))
+    limited "$@"
+  )
+}
+
+need_space() {
+  local free
+  free=$(df --output=avail -B1 -- "$WORK" | tail -n 1)
+  ((free > $1)) || die "not enough free disk space"
+}
+
+# Copy the download once. Everything after this reads the copy, so what is shown,
+# agreed to and installed is the same file, whatever happens to the original.
+take_copy() {
+  local size
+  size=$(stat -L -c %s -- "$1") || die "cannot read the file"
+  ((size <= MAX_FILE)) || die "the file is larger than 2 GB"
+  need_space "$size"
+  (umask 077 && limited head -c "$((MAX_FILE + 1))" -- "$1" >"$2") || die "cannot read the file"
+  size=$(stat -c %s -- "$2")
+  ((size > 0 && size <= MAX_FILE)) || die "the file is empty or larger than 2 GB"
+  chmod 400 -- "$2"
+}
+
 # Read name, version, architecture and scripts from the .rpm itself, since the
 # file name is often shortened (zoom_x86_64.rpm). Layout: a 96-byte lead, the
 # signature header, padding to 8 bytes, then the main header. A header is magic,
 # entry count, data size, 16-byte entries (tag, type, offset, count) and the data.
 read_rpm_header() {
   local file=$1 at=96 count size data tag type offset _
+  local -A seen=()
   be32() { od -An -v -tu4 --endian=big -w16 -j "$1" -N "$2" -- "$file"; }
   # Text ends at a NUL; the limit is for a file that has none.
   text_at() { tail -c "+$1" -- "$file" 2>/dev/null | head -c 256 | tr '\0' '\n' | sed -n 1p || true; }
@@ -156,6 +197,9 @@ read_rpm_header() {
   at=$(((data + size + 7) / 8 * 8))
   header_at
   while read -r tag type offset _; do
+    # Each tag appears once in a real package.
+    [[ -z ${seen[$tag]:-} ]] || continue
+    seen[$tag]=1
     case $tag in
       1000) NAME=$(text_at $((data + offset + 1))) ;;
       1001) VERSION=$(text_at $((data + offset + 1))) ;;
@@ -169,6 +213,34 @@ read_rpm_header() {
   done < <(be32 $((at + 16)) $((count * 16)))
 }
 
+# A .deb is a plain "ar" archive: 8 bytes, then members with a 60-byte header (name
+# in the first 16, size at 48) padded to 2 bytes. Only the two needed are copied out,
+# so this step never writes more than the size of the file.
+split_deb() {
+  local file=$1 out=$2 LC_ALL=C at=8 total n header name size to
+  total=$(stat -c %s -- "$file")
+  [[ $(head -c 8 -- "$file" | tr -d '\0') == '!<arch>' ]] || die "not a valid .deb file"
+  for ((n = 0; n < 16 && at + 60 <= total; n++)); do
+    in_time
+    header=$(tail -c "+$((at + 1))" -- "$file" 2>/dev/null | head -c 60 | tr '\0' '?') || true
+    name=${header:0:16} size=${header:48:10}
+    name=${name%%[ /]*} size=${size%% *}
+    [[ $size =~ ^[0-9]{1,10}$ ]] || die "not a valid .deb file"
+    size=$((10#$size)) at=$((at + 60))
+    ((at + size <= total)) || die "not a valid .deb file"
+    to=
+    case $name in
+      control.tar*) to=$out/control; ((size <= 16777216)) || die "not a valid .deb file" ;;
+      data.tar*) to=$out/data ;;
+    esac
+    if [[ -n $to && ! -e $to ]]; then
+      { tail -c "+$((at + 1))" -- "$file" 2>/dev/null || true; } | head -c "$size" >"$to"
+    fi
+    at=$((at + size + size % 2))
+  done
+  [[ -s $out/control && -s $out/data ]] || die "not a valid .deb file"
+}
+
 read_metadata() {
   local file=$1 work=$2
   local s
@@ -176,22 +248,18 @@ read_metadata() {
   NAME="" VERSION="" ARCH="" MAINT_SCRIPTS=""
   case ${file,,} in
     *.deb)
-      # bsdtar, not ar: it refuses member names that point outside the folder.
+      local fields list
       mkdir "$work/deb"
-      bsdtar -xf "$file" -C "$work/deb" --include 'control.tar*' --include 'data.tar*' 2>/dev/null ||
-        die "not a valid .deb file"
-      local control=("$work"/deb/control.tar*) data=("$work"/deb/data.tar*) fields list
-      [[ -f ${control[0]} && ! -L ${control[0]} && -f ${data[0]} && ! -L ${data[0]} ]] ||
-        die "not a valid .deb file"
+      split_deb "$file" "$work/deb"
       # Read straight from the archive and only so much: nothing is agreed to yet.
-      fields=$(bsdtar -xOf "${control[0]}" --include ./control --include control 2>/dev/null |
+      fields=$(bounded bsdtar -xOf "$work/deb/control" --include ./control --include control 2>/dev/null |
         head -c 65536 | tr -d '\0') || true
-      list=$(bsdtar -tf "${control[0]}" 2>/dev/null | head -c 65536 | tr -d '\0') || true
+      list=$(bounded bsdtar -tf "$work/deb/control" 2>/dev/null | head -c 65536 | tr -d '\0') || true
       field() { sed -n "s/^$1: *//p" <<<"$fields" | sed -n 1p; }
       NAME=$(field Package)
       VERSION=$(field Version)
       ARCH=$(field Architecture)
-      PAYLOAD=${data[0]}
+      PAYLOAD=$work/deb/data
       for s in preinst postinst prerm postrm; do
         ! grep -qxE "(\./)?$s" <<<"$list" || SCRIPTS[$s]=1
       done
@@ -232,13 +300,13 @@ check_arch() {
 offer_native() {
   local -a labels=() cmds=()
   local n
-  if pacman -Si -- "$NAME" >/dev/null 2>&1; then
+  if timeout --foreground 30 pacman -Si -- "$NAME" >/dev/null 2>&1; then
     labels+=("Official repository: $NAME (recommended)")
     cmds+=("repo:$NAME")
   fi
   if command -v yay >/dev/null; then
     for n in "$NAME-bin" "$NAME"; do
-      if [[ -n $(yay -Sia -- "$n" 2>/dev/null) ]]; then
+      if [[ -n $(timeout --foreground 30 yay -Sia -- "$n" 2>/dev/null | head -c 4096) ]]; then
         labels+=("AUR (community maintained): $n")
         cmds+=("aur:$n")
       fi
@@ -261,12 +329,29 @@ offer_native() {
   return 1
 }
 
+# Count what the package would unpack to before anything is written.
+check_size() {
+  local total
+  total=$(bounded bsdtar --numeric-owner -tvf "$PAYLOAD" 2>/dev/null |
+    awk -v entries="$MAX_ENTRIES" -v bytes="$MAX_UNPACKED" '
+      { sum += $5 }
+      NR > entries || sum > bytes { big = 1; exit }
+      END { print big ? "big" : sprintf("%.0f", sum) }') || [[ $total == big ]] || die "cannot read the package"
+  [[ $total != big ]] || die "this package unpacks to more than 8 GB or $MAX_ENTRIES files"
+  # Unpacked once, copied once by makepkg, then compressed.
+  need_space $((total * 3))
+}
+
 extract_payload() {
   local root=$1
+  check_size
   mkdir "$root"
   # bsdtar refuses ".." paths and writing through symlinks by default. Without -p
   # it also drops setuid and setgid rights.
-  bsdtar -xf "$PAYLOAD" -C "$root" --no-same-owner || die "extraction failed"
+  bounded bsdtar -xf "$PAYLOAD" -C "$root" --no-same-owner --no-xattrs --no-acls --no-fflags ||
+    die "extraction failed"
+  # No special rights, and nothing that other users may change.
+  chmod -R u+rwX,go-w,a-st -- "$root"
 
   # pacman reads hidden files at the top of a package as instructions (.INSTALL
   # runs as root). makepkg refuses them too, but they never get that far.
@@ -291,13 +376,75 @@ extract_payload() {
   done
 }
 
-# Files that act beyond the app itself, in folders the system reads on its own:
-# pacman hooks, sudo and login rules, services, timers. Setuid programs would be
-# listed too, though unpacking should have left none.
-find_special() {
-  (cd "$1" && find . \( ! -type d -perm /6000 \) -o \( ! -type d -regextype posix-extended -regex \
-    '\./(etc/(sudoers(\.d/.*)?|pam\.d/.*|pacman(\.conf|\.d/.*)|ld\.so\..*|profile(\.d/.*)?|cron.*|systemd/.*|polkit-1/.*|udev/.*|modules-load\.d/.*|modprobe\.d/.*)|usr/share/(libalpm|polkit-1)/.*|usr/lib/(systemd|udev|modules-load\.d|modprobe\.d|sysctl\.d|tmpfiles\.d|sysusers\.d)/.*)' \)) |
-    LC_ALL=C sed 's/^\.//' | tr '\000-\011\013-\037\177' '?' | head -n 40 || true
+# Check every file that would be installed. Three outcomes:
+#   - an app's usual places (the "usual" list, and new folders named after it): fine
+#   - places that control accounts, sudo, logins or pacman, /usr/local (its programs
+#     replace the system's), anything outside /etc /opt /srv /usr /var, special file
+#     types, and links to elsewhere: refused
+#   - everything else: put in ASK, which the user has to allow
+check_files() {
+  local root=$1 dir own="" result
+  for dir in usr/lib usr/libexec usr/share; do
+    # A folder that is already there belongs to something else, unless this is an update.
+    if [[ ! -e /$dir/$NAME && ! -L /$dir/$NAME ]] ||
+      [[ $(pacman -Qoq -- "/$dir/$NAME" 2>/dev/null) == "$NAME-local" ]]; then
+      own+="$dir/$NAME/ "
+    fi
+  done
+  result=$(find "$root" -mindepth 1 \( ! -type d -o -empty \) -printf '%y\0%m\0%P\0%l\0' |
+    LC_ALL=C limited gawk -v own="$own" '
+      BEGIN {
+        RS = "\0"
+        owned = split(own, mine, " ")
+        usual = "^(opt/.|usr/bin/[^/]+$|usr/lib/\\.build-id/|usr/share/(appdata|applications|bash-completion|doc|doc-base|fish|fonts|help|icons|info|licenses|lintian|locale|man|menu|metainfo|mime|pixmaps|zsh)/)"
+        never = "^(etc/(passwd|shadow|group|gshadow|subuid|subgid|sudo|pam\\.|security/|pacman|ld\\.so\\.preload|fstab|crypttab|shells)|usr/local(/|$)|usr/lib/(security|sudo|pam)(/|$)|usr/share/libalpm(/|$)|var/(lib|cache)/pacman(/|$)|var/tmp(/|$))"
+      }
+      function refuse(why) { gsub(/[[:cntrl:]]/, "?", path); print "refuse", why ": /" path; stop = 1; exit }
+      # Where a link leads, worked out from its text alone.
+      function target(link,   part, i, n, out) {
+        if (link !~ /^\//) { out = "/" path; sub(/\/[^\/]*$/, "", out); link = out "/" link }
+        n = split(link, part, "/"); out = ""
+        for (i = 1; i <= n; i++) {
+          if (part[i] == "" || part[i] == ".") continue
+          if (part[i] == "..") sub(/\/[^\/]*$/, "", out)
+          else out = out "/" part[i]
+        }
+        return out
+      }
+      NR % 4 == 1 { type = $0; next }
+      NR % 4 == 2 { mode = $0; next }
+      NR % 4 == 3 { path = $0; next }
+      {
+        if (path ~ /[[:cntrl:]]/) refuse("a file name has control characters")
+        if (type !~ /^[fdl]$/) refuse("not a file, folder or link")
+        if (length(mode) > 3) refuse("a file asks for special rights")
+        if (path !~ /^(etc|opt|srv|usr|var)\//) refuse("not a place for apps")
+        if (path ~ never) refuse("apps may not change this")
+        if (type == "l") {
+          to = target($0)
+          if (to != "/dev/null" && (to !~ /^\/(bin|etc|lib|lib64|opt|sbin|usr|var)(\/|$)/ || to ~ /^\/(var\/tmp|usr\/local)(\/|$)/))
+            refuse("a link leads outside the system folders")
+        }
+        if (path ~ usual) next
+        for (i = 1; i <= owned; i++) if (index(path "/", mine[i]) == 1) next
+        split(path, part, "/")
+        group = part[1] "/" part[2] (part[4] == "" ? "" : "/" part[3])
+        if (!(group in count)) order[++groups] = group
+        if (++count[group] <= 8) names[group] = names[group] "/" path "\n"
+      }
+      END {
+        if (stop) exit
+        if (groups > 40) { print "refuse this package puts files in too many system folders"; exit }
+        print "ok"
+        for (i = 1; i <= groups; i++) {
+          group = order[i]
+          if (count[group] <= 8) printf "%s", names[group]
+          else print "/" group "/  (" count[group] " files)"
+        }
+      }') || [[ $result == refuse* ]] || die "could not check the files in this package"
+  [[ $result == ok* ]] || die "${result#refuse }"
+  ASK=${result#ok}
+  ASK=${ASK#$'\n'}
 }
 
 # Find shared libraries the program needs and the Arch packages that provide them.
@@ -317,16 +464,18 @@ resolve_dependencies() {
   done < <(ldconfig -p | awk '/=>/ {print $1}')
 
   while IFS= read -r -d '' f; do
+    in_time
     [[ $(head -c4 -- "$f" | tr -d '\0') == $'\x7fELF' ]] || continue
     while read -r lib; do
       [[ -z $lib ]] || needed[$lib]=1
-    done < <(readelf -d "$f" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+    done < <(bounded readelf -d "$f" 2>/dev/null | head -c 1048576 | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
   done < <(find "$root" -type f -print0)
 
   for lib in "${!needed[@]}"; do
+    in_time
     [[ -n ${bundled[$lib]:-} || -n ${system[$lib]:-} ]] && continue
     [[ $lib =~ ^[A-Za-z0-9._+@-]+$ ]] || { UNRESOLVED+=("$(show "$lib")"); continue; }
-    pkg=$(pacman -F --machinereadable -- "$lib" 2>/dev/null |
+    pkg=$(limited pacman -F --machinereadable -- "$lib" 2>/dev/null |
       tr '\0' '\t' | awk -F'\t' -v p="usr/lib/$lib" '$4 == p {print $2; exit}') || true
     if [[ -n $pkg ]]; then
       chosen[$pkg]=1
@@ -359,7 +508,7 @@ package() {
 EOF
 
   (cd "$work" && PKGDEST="$work/out" BUILDDIR="$work/build" PKGEXT=.pkg.tar.zst \
-    makepkg --force --nodeps --noconfirm) || die "building the package failed"
+    limited makepkg --force --nodeps --noconfirm) || die "building the package failed"
 
   # Install dependencies first so they are not marked as explicitly installed.
   ((${#DEPENDS[@]})) && sudo pacman -S --needed --asdeps -- "${DEPENDS[@]}"
@@ -372,18 +521,22 @@ EOF
 install_file() {
   ((EUID != 0)) || die "run this as your normal user, not root"
   [[ -f ${1:-} ]] || die "file not found: $(show "${1:-}")"
-  local file
-  file=$(readlink -f -- "$1")
+  local file ext
+  ext=${1##*.}
+  case ${ext,,} in deb | rpm) ;; *) die "only .deb and .rpm files are supported" ;; esac
 
   WORK=$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/drop-install.XXXXXX")
   # Closing the window sends HUP; leaving through exit clears the work folder then too.
   trap 'exit 130' HUP INT TERM
   trap 'rm -rf -- "$WORK"' EXIT
 
+  allow_time 120
+  file=$WORK/package.${ext,,}
+  take_copy "$1" "$file"
   read_metadata "$file" "$WORK"
   check_arch
 
-  printf 'File:    %s\nPackage: %s %s (%s)\n\n' "$(show "${file##*/}")" "$NAME" "$VERSION" "$ARCH"
+  printf 'File:    %s\nPackage: %s %s (%s)\n\n' "$(show "${1##*/}")" "$NAME" "$VERSION" "$ARCH"
   if offer_native; then return 0; fi
 
   echo "Converting runs software that Arch has not reviewed."
@@ -391,12 +544,11 @@ install_file() {
   [[ -z $MAINT_SCRIPTS ]] || echo "Note: its setup scripts will NOT be run: $MAINT_SCRIPTS"
   gum confirm --default=false "Convert and install $NAME?" || exit 130
 
+  allow_time 900
   extract_payload "$WORK/root"
-
-  local special
-  special=$(find_special "$WORK/root")
-  if [[ -n $special ]]; then
-    printf '\nThese files change how the system works, or run with elevated rights:\n%s\n' "$special"
+  check_files "$WORK/root"
+  if [[ -n $ASK ]]; then
+    printf '\nThese go outside the usual app folders and may change how the system works:\n%s\n' "$ASK"
     gum confirm --default=false "Allow that?" || exit 130
   fi
 
@@ -405,6 +557,7 @@ install_file() {
     sudo pacman -Fy
   fi
   echo "Checking dependencies..."
+  allow_time 600
   resolve_dependencies "$WORK/root"
   if ((${#UNRESOLVED[@]})); then
     printf '\nNo package found for these libraries, so the app may not start:\n'
@@ -412,6 +565,7 @@ install_file() {
     gum confirm --default=false "Install anyway?" || exit 130
   fi
 
+  allow_time 1800
   build_and_install "$WORK"
 }
 

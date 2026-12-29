@@ -24,7 +24,8 @@ A package icon appears on the bar. Click it to see your watched folders.
 ## How it works
 
 1. You download a package, for example `notes-app_2.4.1_amd64.deb`.
-2. A terminal window opens and shows its name, version and architecture.
+2. A terminal window opens, makes a private copy of the file, and shows its name, version and architecture. Everything
+   after this uses that copy.
 3. If the official repositories or the AUR have the same name, you can pick that instead.
 4. Otherwise, if you agree, the file is unpacked, its libraries are matched to Arch packages, and it is installed as
    `notes-app-local`. Libraries that can't be found are listed, and you are asked before it goes on.
@@ -38,7 +39,11 @@ A converted package is software that Arch has not reviewed. **Only install files
 
 - **Setup scripts are never run**, so services and drivers may not work. The installer tells you when a package has them.
 - **It does not update by itself.** Download the new version and install it again.
-- **System files need a second yes.** Services, scheduled jobs, sudo rules, pacman hooks and similar files are listed first.
+- **Every file is checked before it is installed.** Files outside an app's usual folders, such as services and scheduled
+  jobs, are listed and need a second yes.
+- **Some packages are refused**: those that touch sudo, login, account or pacman files, `/usr/local`, or anything outside
+  `/etc`, `/opt`, `/srv`, `/usr` and `/var`.
+- **There are limits**: 2 GB for the file, 8 GB and 200,000 files unpacked, and a time limit on each step before pacman runs.
 - **Setuid programs lose that right**, so an app that relies on it may not work fully.
 - **Your password** is only asked for by `sudo pacman`, or by `yay` for an AUR build, in a window you can read.
 
